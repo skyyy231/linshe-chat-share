@@ -1,0 +1,8 @@
+{
+  "id": "local.chat-share",
+  "name": "群聊共享与角色传话",
+  "description": "让角色能看到更多群聊历史和角色间私聊记录（并可按当前话题检索旧记录）；支持用户让角色B去询问/联系角色A，A直接回复到与用户的私聊。",
+  "type": "extension",
+  "version": "1.0.0",
+  "apiVersion": 1
+}

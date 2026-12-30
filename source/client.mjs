@@ -8,6 +8,7 @@ export function activate(api) {
       const rows = ref([]);
       const error = ref('');
       const busy = ref(false);
+      const autoRunning = ref(false);
       const selected = ref('');
 
       async function load() {
@@ -24,6 +25,28 @@ export function activate(api) {
           if (!api.signal.aborted) error.value = '读取角色私聊记录失败，请稍后再试。';
         } finally {
           busy.value = false;
+        }
+      }
+
+      async function triggerAuto() {
+        if (autoRunning.value) return;
+        autoRunning.value = true;
+        try {
+          const result = await api.rpc('auto-contact');
+          if (!result?.ok) {
+            error.value = result?.reason === 'quota'
+              ? 'Mod 模型额度未开启或已用完，无法主动联系。'
+              : result?.reason === 'need-characters'
+                ? '至少需要两个清醒的角色才能互相联系。'
+                : '这次没有生成有效的主动联系，请稍后再试。';
+          } else {
+            error.value = '';
+            await load();
+          }
+        } catch {
+          if (!api.signal.aborted) error.value = '生成角色主动联系失败，请稍后再试。';
+        } finally {
+          autoRunning.value = false;
         }
       }
 
@@ -65,9 +88,12 @@ export function activate(api) {
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } }, [
           h('div', null, [
             h('h2', { style: { margin: '0 0 4px', fontSize: '20px' } }, '角色私聊'),
-            h('p', { style: { margin: 0, opacity: 0.7, fontSize: '13px' } }, '记录角色之间互相传话的私聊过程。'),
+            h('p', { style: { margin: 0, opacity: 0.7, fontSize: '13px' } }, '记录角色之间互相传话和主动联系的私聊过程；这些内容也会进入双方记忆。'),
           ]),
-          h(Button, { onClick: load, disabled: busy.value }, () => (busy.value ? '刷新中…' : '刷新')),
+          h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } }, [
+            h(Button, { onClick: triggerAuto, disabled: busy.value || autoRunning.value, loading: autoRunning.value }, () => (autoRunning.value ? '联系中…' : '让她们聊一次')),
+            h(Button, { onClick: load, disabled: busy.value || autoRunning.value }, () => (busy.value ? '刷新中…' : '刷新')),
+          ]),
         ]),
         error.value ? h('p', { style: { color: '#c0392b' } }, error.value) : null,
         conversations.value.length === 0
@@ -125,7 +151,7 @@ export function activate(api) {
                 }, [
                   h('div', { style: { display: 'flex', gap: '8px', opacity: 0.75, fontSize: '12px', flexWrap: 'wrap' } }, [
                     h('strong', null, `${r.fromName} → ${r.toName}`),
-                    h('span', null, r.kind === 'question' ? '询问' : r.kind === 'reply' ? '回应' : r.kind || ''),
+                    h('span', null, r.kind === 'question' ? '询问' : r.kind === 'reply' ? '回应' : r.kind === 'auto' ? '主动联系' : r.kind === 'auto_reply' ? '主动回应' : r.kind || ''),
                     h('span', null, fmt(r.createdAt)),
                   ]),
                   h('div', { style: { marginTop: '6px', whiteSpace: 'pre-wrap' } }, r.content || ''),

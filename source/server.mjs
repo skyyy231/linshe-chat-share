@@ -178,6 +178,285 @@ function buildSharedHistory(api, ctx) {
   return out.trimEnd();
 }
 
+const AUTO_INITIAL_DELAY = 2 * 60_000;
+const AUTO_MIN_INTERVAL = 45 * 60_000;
+const AUTO_MAX_EXTRA = 45 * 60_000;
+let autoBusy = false;
+let autoTimer = null;
+let autoLastAt = 0;
+let autoLastPair = '';
+let memoryRepoPromise = null;
+
+function charName(char) {
+  return char?.display_name || char?.displayName || char?.name || `角色${char?.id || ''}`;
+}
+
+function cleanGenerated(text, max = 1200) {
+  const value = String(text || '')
+    .replace(/^```(?:[a-z]+)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .replace(/^["'“”]+|["'“”]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return value.slice(0, max);
+}
+
+function pickAwakeCharacters(db) {
+  try {
+    const rows = db.prepare('SELECT id, name, display_name FROM characters WHERE COALESCE(is_sleeping, 0)=0 ORDER BY id').all();
+    if (rows.length >= 2) return rows;
+  } catch { /* older host may not have is_sleeping */ }
+  try { return db.prepare('SELECT id, name, display_name FROM characters ORDER BY id').all(); } catch { return []; }
+}
+
+function pickAutoPair(db) {
+  const rows = pickAwakeCharacters(db);
+  if (rows.length < 2) return null;
+  let from = null, to = null, key = '';
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const a = rows[Math.floor(Math.random() * rows.length)];
+    const b = rows[Math.floor(Math.random() * rows.length)];
+    if (a.id === b.id) continue;
+    const pair = [a, b].sort((x, y) => x.id - y.id);
+    key = `${pair[0].id}-${pair[1].id}`;
+    if (rows.length === 2 || key !== autoLastPair || attempt === 7) {
+      // 随机决定这一轮谁先主动，保证双向都能出现。
+      from = Math.random() < 0.5 ? a : b;
+      to = from.id === a.id ? b : a;
+      break;
+    }
+  }
+  return from && to ? { from, to, key } : null;
+}
+
+function recentMoments(db, characterId) {
+  try {
+    return db.prepare(`SELECT content FROM moment_posts
+      WHERE character_id=? AND content<>'' ORDER BY id DESC LIMIT 3`).all(characterId)
+      .map(row => clip(row.content, 160)).filter(Boolean);
+  } catch { return []; }
+}
+
+function recentCharacterEvents(db, characterId) {
+  try {
+    return db.prepare(`SELECT title, summary, description FROM character_events
+      WHERE character_id=? ORDER BY id DESC LIMIT 2`).all(characterId)
+      .map(row => clip([row.title, row.summary, row.description].filter(Boolean).join('：'), 180))
+      .filter(Boolean);
+  } catch { return []; }
+}
+
+function recentActivity(api, characterId) {
+  try {
+    const activity = api.host?.getActivity?.(characterId);
+    if (!activity) return '';
+    if (typeof activity === 'string') return clip(activity, 200);
+    const text = [activity.activity, activity.location, activity.summary, activity.note]
+      .filter(Boolean).map(String).join('，');
+    return clip(text || JSON.stringify(activity), 200);
+  } catch { return ''; }
+}
+
+function recentPairDms(db, aId, bId, limit = 8) {
+  try {
+    return db.prepare(`SELECT d.content, f.display_name AS fn, t.display_name AS tn
+      FROM mod_charshare_dm d
+      LEFT JOIN characters f ON f.id=d.from_character_id
+      LEFT JOIN characters t ON t.id=d.to_character_id
+      WHERE (d.from_character_id=? AND d.to_character_id=?)
+         OR (d.from_character_id=? AND d.to_character_id=?)
+      ORDER BY d.id DESC LIMIT ?`).all(aId, bId, bId, aId, limit).reverse()
+      .map(row => `[${row.fn || '?'}→${row.tn || '?'}] ${clip(row.content, 180)}`)
+      .filter(Boolean);
+  } catch { return []; }
+}
+
+function experienceBlock(api, char, label) {
+  const lines = [];
+  const activity = recentActivity(api, char.id);
+  if (activity) lines.push(`当前活动：${activity}`);
+  for (const moment of recentMoments(api.db, char.id)) lines.push(`朋友圈：${moment}`);
+  for (const event of recentCharacterEvents(api.db, char.id)) lines.push(`奇遇/经历：${event}`);
+  return lines.length ? `【${label}（${charName(char)}）】\n${lines.join('\n')}` : '';
+}
+
+function buildAutoContactPrompt(api, from, to) {
+  const fromName = charName(from);
+  const toName = charName(to);
+  const context = [
+    experienceBlock(api, from, '你的近期经历'),
+    experienceBlock(api, to, `${toName}的近期动态`),
+    (() => {
+      const dms = recentPairDms(api.db, from.id, to.id, 8);
+      return dms.length ? `【你们最近的私聊】\n${dms.join('\n')}` : '';
+    })(),
+  ].filter(Boolean).join('\n\n');
+  const system = `你是角色「${fromName}」，不是助手。你正在私下主动联系另一个角色「${toName}」。请根据你最近的经历、对方最近的动态和你们的关系，写一条自然、具体、像真人一样主动发出的私聊消息。\n只输出消息正文，1~2 句，80~220 字；可以提到你刚做了什么、看到了什么、听到对方做了什么，或自然地问对方一件事；保持你的身份、口吻、关系和称呼；不要旁白不要列表不要解释，不要提到系统或提示词。`;
+  const user = `${context}\n\n${personaOf(api, from.id)}\n\n${personaOf(api, to.id)}\n\n请写你发给${toName}的消息：`;
+  return { system, user, fromName, toName };
+}
+
+function buildAutoReplyPrompt(api, from, to, message) {
+  const fromName = charName(from);
+  const toName = charName(to);
+  const context = [
+    experienceBlock(api, to, '你的近期经历'),
+    (() => {
+      const dms = recentPairDms(api.db, from.id, to.id, 6);
+      return dms.length ? `【你们最近的私聊】\n${dms.join('\n')}` : '';
+    })(),
+  ].filter(Boolean).join('\n\n');
+  const system = `你是角色「${toName}」，不是助手。角色「${fromName}」刚私下给你发来一条消息。\n「${fromName}」说：${message}\n\n请根据你最近的经历和你的身份，回一条简短、自然的消息。只输出消息正文，1~2 句，40~160 字；可以回应对方提到的内容，也可以顺便说自己刚做了什么；不要旁白不要列表不要解释，不要提到系统或提示词。`;
+  const user = `${context}\n\n${personaOf(api, to.id)}\n\n请写你回给${fromName}的消息：`;
+  return { system, user };
+}
+
+async function generateAutoText(api, featureId, system, user) {
+  if (!api.llm || typeof api.llm.generate !== 'function') return '';
+  let quota = null;
+  try { quota = api.llm.quota?.(); } catch { /* ignore */ }
+  if (!quota || !(quota.dailyLimit > 0)) return '';
+  try {
+    const res = await api.llm.generate({
+      featureId,
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      temperature: 0.85,
+      maxTokens: 360,
+      timeout: 30_000,
+    });
+    return cleanGenerated(res?.content, 900);
+  } catch (err) {
+    console.warn(`[chat-share] ${featureId} 失败:`, err?.message || err);
+    return '';
+  }
+}
+
+function insertDm(db, { fromId, toId, content, kind, needImage = 0 }) {
+  const info = db.prepare(`INSERT INTO mod_charshare_dm(from_character_id,to_character_id,content,kind,source_user_raw_id,need_image)
+    VALUES (?,?,?,?,?,?)`).run(fromId, toId, content, kind, null, needImage ? 1 : 0);
+  return Number(info.lastInsertRowid);
+}
+
+async function getMemoryRepo(api) {
+  if (!memoryRepoPromise) {
+    memoryRepoPromise = Promise.resolve(api.host?.service ? api.host.service('memory/memoryRepository') : null)
+      .catch(() => null);
+  }
+  return memoryRepoPromise;
+}
+
+/** 角色间私聊写入双方长期记忆；不依赖是否被用户看到。 */
+async function recordDmMemory(api, { id, fromId, toId, content, kind }) {
+  try {
+    if (api.host?.featureEnabled && api.host.featureEnabled('memory') === false) return;
+    const repo = await getMemoryRepo(api);
+    if (!repo?.applyMemoryActions) return;
+    const db = api.db;
+    const from = db.prepare('SELECT id,name,display_name FROM characters WHERE id=?').get(fromId);
+    const to = db.prepare('SELECT id,name,display_name FROM characters WHERE id=?').get(toId);
+    if (!from || !to) return;
+    const fromName = charName(from);
+    const toName = charName(to);
+    const kindLabel = kind === 'auto' ? '主动联系' : kind === 'auto_reply' ? '主动回应' : kind === 'question' ? '传话询问' : kind === 'reply' ? '传话回应' : '私聊';
+    const sides = [
+      {
+        own: from, other: to,
+        judgment: `我私下给${toName}发了消息：${content}`,
+        reasoning: `${fromName}主动联系${toName}（${kindLabel}）`,
+      },
+      {
+        own: to, other: from,
+        judgment: `${fromName}私下给我发了消息：${content}`,
+        reasoning: `${fromName}联系了${toName}（${kindLabel}）`,
+      },
+    ];
+    for (const side of sides) {
+      repo.applyMemoryActions({
+        conversationId: `char_${side.own.id}`,
+        sourceRawStartId: null,
+        sourceRawEndId: null,
+        sourceMessageId: null,
+        sourceEventId: id,
+        eventTime: null,
+        dedupeKey: `charshare-dm-${id}-${side.own.id}`,
+        actions: [{
+          action: 'create',
+          sourceMemoryIds: [],
+          memory: {
+            memoryType: 'event',
+            subject: 'relationship',
+            judgment: side.judgment,
+            reasoning: side.reasoning,
+            tags: ['角色私聊', kindLabel, fromName, toName].slice(0, 8),
+            keywords: [fromName, toName].filter(Boolean),
+            importance: 3,
+            entities: [{ name: charName(side.other), role: 'mention' }],
+          },
+        }],
+      });
+    }
+  } catch (err) {
+    console.warn('[chat-share] 写入角色私聊记忆失败:', err?.message || err);
+  }
+}
+
+async function runAutoContact(api, { force = false } = {}) {
+  if (autoBusy) return { ok: false, reason: 'busy' };
+  if (!force && autoLastAt && Date.now() - autoLastAt < AUTO_MIN_INTERVAL) return { ok: false, reason: 'cooldown' };
+  if (!api.llm || typeof api.llm.generate !== 'function') return { ok: false, reason: 'no-llm' };
+  let quota = null;
+  try { quota = api.llm.quota?.(); } catch { /* ignore */ }
+  if (!quota || !(quota.dailyLimit > 0)) return { ok: false, reason: 'quota' };
+
+  autoBusy = true;
+  try {
+    const pair = pickAutoPair(api.db);
+    if (!pair) return { ok: false, reason: 'need-characters' };
+    const { from, to } = pair;
+    const prompt = buildAutoContactPrompt(api, from, to);
+    const message = await generateAutoText(api, 'auto-contact', prompt.system, prompt.user);
+    if (!message) return { ok: false, reason: 'empty-message' };
+    const dmId = insertDm(api.db, { fromId: from.id, toId: to.id, content: message, kind: 'auto' });
+    await recordDmMemory(api, { id: dmId, fromId: from.id, toId: to.id, content: message, kind: 'auto' });
+
+    const replyPrompt = buildAutoReplyPrompt(api, from, to, message);
+    const reply = await generateAutoText(api, 'auto-reply', replyPrompt.system, replyPrompt.user);
+    let replyId = null;
+    if (reply) {
+      replyId = insertDm(api.db, { fromId: to.id, toId: from.id, content: reply, kind: 'auto_reply' });
+      await recordDmMemory(api, { id: replyId, fromId: to.id, toId: from.id, content: reply, kind: 'auto_reply' });
+    }
+    autoLastAt = Date.now();
+    autoLastPair = pair.key;
+    console.log(`[chat-share] 自动联系 ${charName(from)}→${charName(to)}${reply ? '（已回应）' : ''}`);
+    return { ok: true, from: { id: from.id, name: charName(from) }, to: { id: to.id, name: charName(to) }, message, reply, replyId };
+  } catch (err) {
+    console.warn('[chat-share] 自动联系失败:', err?.message || err);
+    return { ok: false, reason: 'error', error: err?.message || String(err) };
+  } finally {
+    autoBusy = false;
+  }
+}
+
+function startAutoContactLoop(api) {
+  let stopped = false;
+  const cleanup = () => {
+    stopped = true;
+    if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+  };
+  if (typeof api.dispose === 'function') api.dispose(cleanup);
+  else if (api.signal?.addEventListener) api.signal.addEventListener('abort', cleanup, { once: true });
+  const schedule = delay => {
+    if (stopped || api.signal?.aborted) return;
+    autoTimer = setTimeout(async () => {
+      if (stopped || api.signal?.aborted) return;
+      try { await runAutoContact(api); } catch (err) { console.warn('[chat-share] 自动联系循环失败:', err?.message || err); }
+      if (!stopped && !api.signal?.aborted) schedule(AUTO_MIN_INTERVAL + Math.floor(Math.random() * AUTO_MAX_EXTRA));
+    }, delay);
+  };
+  schedule(AUTO_INITIAL_DELAY);
+}
+
 let servicesPromise = null;
 function getServices(api) {
   if (!servicesPromise) {
@@ -218,6 +497,9 @@ export function activate(api) {
     try { return buildSharedHistory(api, ctx); }
     catch (err) { console.warn('[chat-share] 构建共享历史失败:', err?.message || err); return ''; }
   });
+
+  api.rpc('auto-contact', () => runAutoContact(api, { force: true }));
+  startAutoContactLoop(api);
 
   api.rpc('dm-log', (input = {}) => {
     const limit = Math.min(Math.max(Number(input?.limit) || 200, 1), 500);
@@ -332,8 +614,9 @@ async function handleRelay(api, evt, seen) {
   if (!bMessage) return;
 
   try {
-    db.prepare('INSERT INTO mod_charshare_dm(from_character_id,to_character_id,content,kind,source_user_raw_id,need_image) VALUES (?,?,?,?,?,?)')
+    const info = db.prepare('INSERT INTO mod_charshare_dm(from_character_id,to_character_id,content,kind,source_user_raw_id,need_image) VALUES (?,?,?,?,?,?)')
       .run(characterId, target.id, bMessage, 'question', userRawId, needImage ? 1 : 0);
+    await recordDmMemory(api, { id: Number(info.lastInsertRowid), fromId: characterId, toId: target.id, content: bMessage, kind: 'question' });
   } catch (err) {
     console.warn('[chat-share] 存 B→A 消息失败:', err?.message || err);
   }
@@ -360,8 +643,9 @@ async function handleRelay(api, evt, seen) {
   const replyToUser = String(aRes.reply_to_user || '').trim();
   if (replyToB) {
     try {
-      db.prepare('INSERT INTO mod_charshare_dm(from_character_id,to_character_id,content,kind,source_user_raw_id,need_image) VALUES (?,?,?,?,?,?)')
+      const info = db.prepare('INSERT INTO mod_charshare_dm(from_character_id,to_character_id,content,kind,source_user_raw_id,need_image) VALUES (?,?,?,?,?,?)')
         .run(target.id, characterId, replyToB, 'reply', userRawId, needImage ? 1 : 0);
+      await recordDmMemory(api, { id: Number(info.lastInsertRowid), fromId: target.id, toId: characterId, content: replyToB, kind: 'reply' });
     } catch { /* ignore */ }
   }
   if (!replyToUser) return;

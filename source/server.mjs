@@ -51,8 +51,16 @@ function personaOf(api, id) {
   const c = getCharacter(api, id);
   if (!c) return '';
   const name = c.displayName || c.display_name || c.name || `角色${id}`;
-  const prompt = String(c.basePrompt || c.base_prompt || c.shortPrompt || c.short_prompt || '').slice(0, 1400);
+  const prompt = String(c.basePrompt || c.base_prompt || c.shortPrompt || c.short_prompt || '').slice(0, 6000);
   return `角色名：${name}\n${prompt}`;
+}
+
+function worldBlock(api) {
+  try {
+    if (typeof api.host?.worldHidden === 'function' && api.host.worldHidden()) return '';
+    const world = String(api.host?.worldText?.() || '').trim();
+    return world ? `【当前世界观（必须遵守）】\n${world.slice(0, 5000)}` : '';
+  } catch { return ''; }
 }
 
 function buildSharedHistory(api, ctx) {
@@ -203,10 +211,10 @@ function cleanGenerated(text, max = 1200) {
 
 function pickAwakeCharacters(db) {
   try {
-    const rows = db.prepare('SELECT id, name, display_name FROM characters WHERE COALESCE(is_sleeping, 0)=0 ORDER BY id').all();
-    if (rows.length >= 2) return rows;
+    const rows = db.prepare("SELECT id, name, display_name FROM characters WHERE COALESCE(is_sleeping, 0)=0 AND id<>1 AND name<>'default' ORDER BY id").all();
+    return rows;
   } catch { /* older host may not have is_sleeping */ }
-  try { return db.prepare('SELECT id, name, display_name FROM characters ORDER BY id').all(); } catch { return []; }
+  try { return db.prepare("SELECT id, name, display_name FROM characters WHERE id<>1 AND name<>'default' ORDER BY id").all(); } catch { return []; }
 }
 
 function pickAutoPair(db) {
@@ -291,8 +299,15 @@ function buildAutoContactPrompt(api, from, to) {
       return dms.length ? `【你们最近的私聊】\n${dms.join('\n')}` : '';
     })(),
   ].filter(Boolean).join('\n\n');
-  const system = `你是角色「${fromName}」，不是助手。你正在私下主动联系另一个角色「${toName}」。请根据你最近的经历、对方最近的动态和你们的关系，写一条自然、具体、像真人一样主动发出的私聊消息。\n只输出消息正文，1~2 句，80~220 字；可以提到你刚做了什么、看到了什么、听到对方做了什么，或自然地问对方一件事；保持你的身份、口吻、关系和称呼；不要旁白不要列表不要解释，不要提到系统或提示词。`;
-  const user = `${context}\n\n${personaOf(api, from.id)}\n\n${personaOf(api, to.id)}\n\n请写你发给${toName}的消息：`;
+  const world = worldBlock(api);
+  const system = [
+    `你是角色「${fromName}」，不是助手，也不是${toName}。你正在私下主动联系另一个角色「${toName}」。`,
+    world,
+    `【你（${fromName}）的人设——身份、性格、说话习惯、知识、关系、称呼都必须遵守】\n${personaOf(api, from.id)}`,
+    `【对方（${toName}）的资料——只用于理解对方，不要用对方的口吻说话】\n${personaOf(api, to.id)}`,
+    `请根据你最近的经历、对方最近的动态、你们的关系和当前世界观，写一条自然、具体、像真人一样主动发出的私聊消息。\n只输出消息正文，1~2 句，80~220 字；可以提到你刚做了什么、看到了什么、听到对方做了什么，或自然地问对方一件事；保持${fromName}的身份、口吻、关系和称呼；不要旁白不要列表不要解释，不要提到系统或提示词。`,
+  ].filter(Boolean).join('\n\n');
+  const user = `${context}\n\n请写你（${fromName}）发给${toName}的消息：`;
   return { system, user, fromName, toName };
 }
 
@@ -306,8 +321,14 @@ function buildAutoReplyPrompt(api, from, to, message) {
       return dms.length ? `【你们最近的私聊】\n${dms.join('\n')}` : '';
     })(),
   ].filter(Boolean).join('\n\n');
-  const system = `你是角色「${toName}」，不是助手。角色「${fromName}」刚私下给你发来一条消息。\n「${fromName}」说：${message}\n\n请根据你最近的经历和你的身份，回一条简短、自然的消息。只输出消息正文，1~2 句，40~160 字；可以回应对方提到的内容，也可以顺便说自己刚做了什么；不要旁白不要列表不要解释，不要提到系统或提示词。`;
-  const user = `${context}\n\n${personaOf(api, to.id)}\n\n请写你回给${fromName}的消息：`;
+  const world = worldBlock(api);
+  const system = [
+    `你是角色「${toName}」，不是助手，也不是${fromName}。角色「${fromName}」刚私下给你发来一条消息。`,
+    world,
+    `【你（${toName}）的人设——身份、性格、说话习惯、知识、关系、称呼都必须遵守】\n${personaOf(api, to.id)}`,
+    `「${fromName}」说：${message}\n\n请以${toName}的身份，根据你最近的经历和当前世界观，回一条简短、自然的消息。只输出消息正文，1~2 句，40~160 字；可以回应对方提到的内容，也可以顺便说自己刚做了什么；不要旁白不要列表不要解释，不要提到系统或提示词。`,
+  ].filter(Boolean).join('\n\n');
+  const user = `${context}\n\n请写你（${toName}）回给${fromName}的消息：`;
   return { system, user };
 }
 
@@ -544,7 +565,7 @@ async function handleRelay(api, evt, seen) {
   } catch { /* ignore */ }
   let candidates = [];
   try {
-    candidates = db.prepare('SELECT id, name, display_name FROM characters WHERE id<>?').all(characterId);
+    candidates = db.prepare("SELECT id, name, display_name FROM characters WHERE id<>? AND id<>1 AND name<>'default'").all(characterId);
   } catch { return; }
   const mentioned = candidates.filter(c =>
     (c.display_name && text0.includes(c.display_name)) ||
@@ -594,12 +615,13 @@ async function handleRelay(api, evt, seen) {
   const recent = db.prepare('SELECT role, content FROM raw_messages WHERE conversation_id=? ORDER BY id DESC LIMIT 6').all(`char_${characterId}`).reverse()
     .map(m => `${m.role === 'user' ? '用户' : bName}：${String(m.content || '').slice(0, 500)}`).join('\n');
 
+  const relayWorld = worldBlock(api);
   let bMessage = '';
   try {
     const res = await api.llm.generate({
       featureId: 'relay-b2a',
       messages: [
-        { role: 'system', content: `你是角色「${bName}」。请以你的身份和语气，给另一个角色「${aName}」写一条简短的私聊消息，把用户让你转达的请求/问题说清楚。只输出消息文本，不要解释。\n\n你的人设：\n${personaOf(api, characterId)}` },
+        { role: 'system', content: `你是角色「${bName}」，不是助手，也不是${aName}。请以你的身份和语气，给另一个角色「${aName}」写一条简短的私聊消息，把用户让你转达的请求/问题说清楚。只输出消息文本，不要解释。\n\n${relayWorld}\n\n你的人设：\n${personaOf(api, characterId)}` },
         { role: 'user', content: `最近对话：\n${recent}\n\n用户对你说：${text0.slice(0, 1500)}\n要转达/询问：${request}\n\n请写你发给${aName}的消息：` },
       ],
       temperature: 0.8,
@@ -626,7 +648,7 @@ async function handleRelay(api, evt, seen) {
     const res = await api.llm.generate({
       featureId: 'relay-a',
       messages: [
-        { role: 'system', content: `你是角色「${aName}」。另一个角色「${bName}」刚私聊你说：${bMessage}\n背景：用户对${bName}说：${text0.slice(0, 1000)}（要转达/要求：${request}）。\n请以${aName}的身份输出 JSON：{"reply_to_b":"给${bName}的简短回应","reply_to_user":"给用户的消息；若用户要求你拍照片/发图，就自然表示你会发给他看"}\n只输出 JSON。\n\n你的人设：\n${personaOf(api, target.id)}` },
+        { role: 'system', content: `你是角色「${aName}」，不是助手，也不是${bName}。另一个角色「${bName}」刚私聊你说：${bMessage}\n背景：用户对${bName}说：${text0.slice(0, 1000)}（要转达/要求：${request}）。\n请以${aName}的身份输出 JSON：{"reply_to_b":"给${bName}的简短回应","reply_to_user":"给用户的消息；若用户要求你拍照片/发图，就自然表示你会发给他看"}\n只输出 JSON。\n\n${relayWorld}\n\n你的人设：\n${personaOf(api, target.id)}` },
         { role: 'user', content: `请写：给${bName}的回应，以及发给用户的消息。` },
       ],
       temperature: 0.8,
